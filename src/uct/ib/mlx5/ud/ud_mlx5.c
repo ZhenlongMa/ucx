@@ -723,10 +723,15 @@ static void
 uct_ud_mlx5_iface_async_handler(int fd, ucs_event_set_types_t events, void *arg)
 {
     uct_ud_mlx5_iface_t *iface = arg;
+    ucs_status_t status;
 
     uct_ud_iface_async_progress(&iface->super);
 
-    uct_ib_iface_pre_arm(&iface->super.super);
+    status = uct_ud_iface_async_pre_arm(&iface->super, fd);
+    if (status != UCS_OK) {
+        return;
+    }
+
     uct_ib_mlx5dv_arm_cq(&iface->cq[UCT_IB_DIR_RX], 1);
 
     ucs_assert(iface->super.async.event_cb != NULL);
@@ -744,12 +749,13 @@ ucs_status_t uct_ud_mlx5_iface_event_arm(uct_iface_h tl_iface, unsigned events)
 
     uct_ud_enter(&iface->super);
 
-    status = uct_ud_iface_event_arm_common(&iface->super, events, &dirs);
-    if (status != UCS_OK) {
+    if (ucs_unlikely(md->super.dev.flags & UCT_IB_DEVICE_FAILED)) {
+        status = UCS_OK;
         goto out;
     }
 
-    if (ucs_unlikely(md->super.dev.flags & UCT_IB_DEVICE_FAILED)) {
+    status = uct_ud_iface_event_arm_common(&iface->super, events, &dirs);
+    if (status != UCS_OK) {
         goto out;
     }
 

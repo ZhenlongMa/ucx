@@ -369,6 +369,8 @@ unsigned uct_ud_iface_dispatch_pending_rx_do(uct_ud_iface_t *iface);
 ucs_status_t uct_ud_iface_event_arm_common(uct_ud_iface_t *iface,
                                            unsigned events, uint64_t *dirs_p);
 
+ucs_status_t uct_ud_iface_async_pre_arm(uct_ud_iface_t *iface, int fd);
+
 void uct_ud_iface_progress_enable(uct_iface_h tl_iface, unsigned flags);
 
 void uct_ud_iface_progress_disable(uct_iface_h tl_iface, unsigned flags);

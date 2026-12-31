@@ -571,6 +571,7 @@ static void uct_ud_verbs_iface_async_handler(int fd,
                                              void *arg)
 {
     uct_ud_iface_t *iface = arg;
+    ucs_status_t status;
 
     uct_ud_iface_async_progress(iface);
 
@@ -578,7 +579,11 @@ static void uct_ud_verbs_iface_async_handler(int fd,
      * if user asks to provide notifications for all completion
      * events by calling uct_iface_event_arm(), RX CQ will be
      * armed again with solicited flag = 0 */
-    uct_ib_iface_pre_arm(&iface->super);
+    status = uct_ud_iface_async_pre_arm(iface, fd);
+    if (status != UCS_OK) {
+        return;
+    }
+
     uct_ib_iface_arm_cq(&iface->super, UCT_IB_DIR_RX, 1);
 
     ucs_assert(iface->async.event_cb != NULL);

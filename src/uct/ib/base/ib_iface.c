@@ -2448,6 +2448,8 @@ ucs_status_t uct_ib_iface_pre_arm(uct_ib_iface_t *iface)
     } while (res == 0);
 
     if (errno != EAGAIN) {
+        ucs_diag("ibv_get_cq_event(" UCT_IB_IFACE_FMT ") failed: %m",
+                 UCT_IB_IFACE_ARG(iface));
         return UCS_ERR_IO_ERROR;
     }
 

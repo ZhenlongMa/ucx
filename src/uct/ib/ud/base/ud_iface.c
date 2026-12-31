@@ -1028,6 +1028,32 @@ ucs_status_t uct_ud_iface_event_arm_common(uct_ud_iface_t *iface,
     return UCS_OK;
 }
 
+ucs_status_t uct_ud_iface_async_pre_arm(uct_ud_iface_t *iface, int fd)
+{
+    uct_ib_device_t *dev = uct_ib_iface_device(&iface->super);
+    ucs_status_t status;
+
+    if (ucs_unlikely(dev->flags & UCT_IB_DEVICE_FAILED)) {
+        ucs_diag("iface %p: device %s failed, removing fd %d async handler",
+                 iface, uct_ib_device_name(dev), fd);
+        status = UCS_ERR_IO_ERROR;
+        goto err_remove_handler;
+    }
+
+    status = uct_ib_iface_pre_arm(&iface->super);
+    if ((status != UCS_OK) && (status != UCS_ERR_BUSY)) {
+        ucs_diag("iface %p: pre arm failed on fd %d (%s), removing handler",
+                 iface, fd, ucs_status_string(status));
+        goto err_remove_handler;
+    }
+
+    return UCS_OK;
+
+err_remove_handler:
+    ucs_async_remove_handler(fd, 0);
+    return status;
+}
+
 void uct_ud_iface_progress_enable(uct_iface_h tl_iface, unsigned flags)
 {
     uct_ud_iface_t *iface       = ucs_derived_of(tl_iface, uct_ud_iface_t);
