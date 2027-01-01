@@ -308,9 +308,14 @@ static unsigned uct_ud_ep_deferred_timeout_handler(void *arg)
 
     uct_ud_ep_purge(ep, UCS_ERR_ENDPOINT_TIMEOUT);
 
-    status = uct_iface_handle_ep_err(&iface->super.super.super,
-                                     &ep->super.super,
-                                     UCS_ERR_ENDPOINT_TIMEOUT);
+    if (ep->flags & UCT_UD_EP_FLAG_ERR_HANDLER_INVOKED) {
+        goto out;
+    }
+
+    ep->flags |= UCT_UD_EP_FLAG_ERR_HANDLER_INVOKED;
+    status     = uct_iface_handle_ep_err(&iface->super.super.super,
+                                         &ep->super.super,
+                                         UCS_ERR_ENDPOINT_TIMEOUT);
     if (status != UCS_OK) {
         ucs_fatal("UD endpoint %p to "UCT_UD_EP_PEER_NAME_FMT": "
                   "unhandled timeout error",
@@ -1959,6 +1964,48 @@ ucs_status_t uct_ud_ep_invalidate(uct_ep_h tl_ep,
     uct_ud_ep_handle_timeout(ep);
     uct_ud_leave(iface);
     return UCS_OK;
+}
+
+void uct_ud_ep_handle_device_fatal(uct_ud_ep_t *ep)
+{
+    uct_ud_iface_t *iface = ucs_derived_of(ep->super.super.iface,
+                                           uct_ud_iface_t);
+    ucs_log_level_t log_lvl;
+    ucs_status_t status;
+
+    ucs_callbackq_remove_oneshot(&iface->super.super.worker->super.progress_q,
+                                 ep, uct_ud_ep_remove_timeout_filter, ep);
+
+    if (ep->flags & UCT_UD_EP_FLAG_DISCONNECTED) {
+        uct_ud_ep_purge(ep, UCS_ERR_NO_DEVICE);
+        return;
+    }
+
+    if (ep->flags & UCT_UD_EP_FLAG_PRIVATE) {
+        uct_ud_iface_cep_remove_ep(iface, ep);
+        uct_ud_ep_purge(ep, UCS_ERR_NO_DEVICE);
+        uct_ep_destroy(&ep->super.super);
+        return;
+    }
+
+    ucs_wtimer_remove(&iface->tx.timer, &ep->timer);
+    uct_ud_ep_purge(ep, UCS_ERR_NO_DEVICE);
+
+    if (ep->flags & UCT_UD_EP_FLAG_ERR_HANDLER_INVOKED) {
+        return;
+    }
+
+    ep->flags |= UCT_UD_EP_FLAG_ERR_HANDLER_INVOKED;
+    status     = uct_iface_handle_ep_err(&iface->super.super.super,
+                                         &ep->super.super, UCS_ERR_NO_DEVICE);
+    if (status != UCS_OK) {
+        log_lvl = uct_base_iface_failure_log_level(&iface->super.super, status,
+                                                   UCS_ERR_NO_DEVICE);
+        ucs_log(log_lvl,
+                "UD endpoint %p to " UCT_UD_EP_PEER_NAME_FMT
+                ": device fatal error",
+                ep, UCT_UD_EP_PEER_NAME_ARG(ep));
+    }
 }
 
 int uct_ud_ep_is_connected_to_addr(const uct_ud_ep_t *ep,

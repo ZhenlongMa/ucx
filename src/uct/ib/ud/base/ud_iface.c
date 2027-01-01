@@ -617,6 +617,23 @@ err_eps_array:
     return status;
 }
 
+void uct_ud_iface_handle_device_fatal(uct_ib_iface_t *ib_iface)
+{
+    uct_ud_iface_t *iface = ucs_derived_of(ib_iface, uct_ud_iface_t);
+    uct_ud_ep_t *ep;
+    int i;
+
+    uct_ud_iface_progress_disable(&ib_iface->super.super,
+                                  UCT_PROGRESS_SEND | UCT_PROGRESS_RECV |
+                                  UCT_PROGRESS_THREAD_SAFE);
+
+    uct_ud_enter(iface);
+    ucs_ptr_array_for_each(ep, i, &iface->eps) {
+        uct_ud_ep_handle_device_fatal(ep);
+    }
+    uct_ud_leave(iface);
+}
+
 static void uct_ud_iface_delete_eps(uct_ud_iface_t *iface)
 {
     uct_ud_ep_t *ep;
@@ -1036,7 +1053,7 @@ ucs_status_t uct_ud_iface_async_pre_arm(uct_ud_iface_t *iface, int fd)
     if (ucs_unlikely(dev->flags & UCT_IB_DEVICE_FAILED)) {
         ucs_diag("iface %p: device %s failed, removing fd %d async handler",
                  iface, uct_ib_device_name(dev), fd);
-        status = UCS_ERR_IO_ERROR;
+        status = UCS_ERR_NO_DEVICE;
         goto err_remove_handler;
     }
 

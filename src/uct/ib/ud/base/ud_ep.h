@@ -228,10 +228,11 @@ enum {
 
     /* Endpoint is currently executing the pending queue */
 #if UCS_ENABLE_ASSERT
-    UCT_UD_EP_FLAG_IN_PENDING        = UCS_BIT(12)
+    UCT_UD_EP_FLAG_IN_PENDING        = UCS_BIT(12),
 #else
-    UCT_UD_EP_FLAG_IN_PENDING        = 0
+    UCT_UD_EP_FLAG_IN_PENDING        = 0,
 #endif
+    UCT_UD_EP_FLAG_ERR_HANDLER_INVOKED = UCS_BIT(13)
 };
 
 typedef struct uct_ud_peer_name {
@@ -345,6 +346,8 @@ void uct_ud_ep_pending_purge(uct_ep_h ep, uct_pending_purge_callback_t cb,
                              void *arg);
 
 void uct_ud_ep_disconnect(uct_ep_h ep);
+
+void uct_ud_ep_handle_device_fatal(uct_ud_ep_t *ep);
 
 void uct_ud_ep_window_release_completed(uct_ud_ep_t *ep, int is_async);
 

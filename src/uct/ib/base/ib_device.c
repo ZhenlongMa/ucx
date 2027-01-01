@@ -233,8 +233,14 @@ uct_ib_device_async_event_dispatch_fatal(uct_ib_device_t *dev)
 
     ucs_spin_lock(&dev->async_event_lock);
     dev->flags |= UCT_IB_DEVICE_FAILED;
-    kh_foreach_key(&dev->async_events_hash, event,
-                   uct_ib_device_async_event_dispatch_nolock(dev, &event));
+    kh_foreach_key(&dev->async_events_hash, event, {
+#if HAVE_DECL_IBV_EVENT_DEVICE_SPEED_CHANGE
+        if (event.event_type == IBV_EVENT_DEVICE_SPEED_CHANGE) {
+            continue;
+        }
+#endif
+        uct_ib_device_async_event_dispatch_nolock(dev, &event);
+    });
     ucs_spin_unlock(&dev->async_event_lock);
 }
 
@@ -589,6 +595,7 @@ uct_ib_device_cleanup_async_events(uct_ib_device_t *dev)
     uct_ib_device_async_event_unregister(
             dev, IBV_EVENT_DEVICE_SPEED_CHANGE, 0);
 #endif
+    uct_ib_device_async_event_unregister(dev, IBV_EVENT_DEVICE_FATAL, 0);
 
     if (kh_size(&dev->async_events_hash) != 0) {
         ucs_warn("async_events_hash not empty");
@@ -605,17 +612,32 @@ static ucs_status_t uct_ib_device_init_async_events(uct_ib_device_t *dev)
     kh_init_inplace(uct_ib_async_event, &dev->async_events_hash);
     status = ucs_spinlock_init(&dev->async_event_lock, 0);
     if (status != UCS_OK) {
-        return status;
+        goto err_destroy_hash;
+    }
+
+    status = uct_ib_device_async_event_register(dev, IBV_EVENT_DEVICE_FATAL, 0);
+    if (status != UCS_OK) {
+        goto err_destroy_lock;
     }
 
 #if HAVE_DECL_IBV_EVENT_DEVICE_SPEED_CHANGE
     status = uct_ib_device_async_event_register(
             dev, IBV_EVENT_DEVICE_SPEED_CHANGE, 0);
     if (status != UCS_OK) {
-        uct_ib_device_cleanup_async_events(dev);
+        goto err_unregister_fatal;
     }
 #endif
 
+    return UCS_OK;
+
+#if HAVE_DECL_IBV_EVENT_DEVICE_SPEED_CHANGE
+err_unregister_fatal:
+    uct_ib_device_async_event_unregister(dev, IBV_EVENT_DEVICE_FATAL, 0);
+#endif
+err_destroy_lock:
+    ucs_spinlock_destroy(&dev->async_event_lock);
+err_destroy_hash:
+    kh_destroy_inplace(uct_ib_async_event, &dev->async_events_hash);
     return status;
 }
 

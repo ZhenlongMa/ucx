@@ -1884,10 +1884,46 @@ static ucs_status_t uct_ib_iface_destroy_comp_channel(uct_ib_iface_t *iface)
 unsigned uct_ib_iface_port_speed_change_progress(void *arg)
 {
     uct_ib_async_event_ctx_t *async_ctx = arg;
+    uct_ib_iface_t *iface = ucs_container_of(async_ctx, uct_ib_iface_t,
+                                             async_ctx);
+    uct_ib_device_t *dev  = uct_ib_iface_device(iface);
 
-    async_ctx->cb(async_ctx->arg, UCT_EVENT_SPEED_CHANGE);
-    ucs_callbackq_remove_safe(async_ctx->super.cbq, async_ctx->super.cb_id);
-    async_ctx->super.cb_id = UCS_CALLBACKQ_ID_NULL;
+    ucs_spin_lock(&dev->async_event_lock);
+    if (async_ctx->super.cb_id != UCS_CALLBACKQ_ID_NULL) {
+        ucs_callbackq_remove_safe(async_ctx->super.cbq, async_ctx->super.cb_id);
+        async_ctx->super.cb_id = UCS_CALLBACKQ_ID_NULL;
+    }
+    ucs_spin_unlock(&dev->async_event_lock);
+
+    if (!(dev->flags & UCT_IB_DEVICE_FAILED)) {
+        async_ctx->cb(async_ctx->arg, UCT_EVENT_SPEED_CHANGE);
+    }
+
+    return 1;
+}
+
+static unsigned uct_ib_iface_device_fatal_progress(void *arg)
+{
+    uct_ib_async_event_wait_t *wait_ctx = arg;
+    uct_ib_iface_t *iface = ucs_container_of(wait_ctx, uct_ib_iface_t,
+                                             fatal_async_ctx);
+    uct_ib_device_t *dev  = uct_ib_iface_device(iface);
+
+    ucs_spin_lock(&dev->async_event_lock);
+    if (wait_ctx->cb_id != UCS_CALLBACKQ_ID_NULL) {
+        ucs_callbackq_remove_safe(wait_ctx->cbq, wait_ctx->cb_id);
+        wait_ctx->cb_id = UCS_CALLBACKQ_ID_NULL;
+    }
+    ucs_spin_unlock(&dev->async_event_lock);
+
+    if (iface->async_ctx.cb != NULL) {
+        iface->async_ctx.cb(iface->async_ctx.arg, UCT_EVENT_DEVICE_FATAL);
+    }
+
+    if (iface->ops->handle_device_fatal != NULL) {
+        iface->ops->handle_device_fatal(iface);
+    }
+
     return 1;
 }
 
@@ -2085,12 +2121,32 @@ UCS_CLASS_INIT_FUNC(uct_ib_iface_t, uct_iface_ops_t *tl_ops,
     }
 #endif
 
+    if ((self->ops->handle_device_fatal != NULL) ||
+        (self->async_ctx.cb != NULL)) {
+        self->fatal_async_ctx.cbq = &self->super.worker->super.progress_q;
+        self->fatal_async_ctx.cb  = uct_ib_iface_device_fatal_progress;
+        status = uct_ib_device_async_event_wait(dev, IBV_EVENT_DEVICE_FATAL, 0,
+                                                &self->fatal_async_ctx);
+        if (status != UCS_OK) {
+            goto err_cancel_speed_change;
+        }
+    } else {
+        self->fatal_async_ctx.cb = NULL;
+    }
+
     ucs_debug("created uct_ib_iface_t headroom_ofs %d payload_ofs %d hdr_ofs %d data_sz %d",
               self->config.rx_headroom_offset, self->config.rx_payload_offset,
               self->config.rx_hdr_offset, self->config.seg_size);
 
     return UCS_OK;
 
+err_cancel_speed_change:
+#if HAVE_DECL_IBV_EVENT_DEVICE_SPEED_CHANGE
+    if (self->async_ctx.cb != NULL) {
+        uct_ib_device_async_event_cancel(dev, IBV_EVENT_DEVICE_SPEED_CHANGE, 0,
+                                         &self->async_ctx.super);
+    }
+#endif
 err_destroy_send_cq:
     self->ops->destroy_cq(self, UCT_IB_DIR_TX);
 err_destroy_stats:
@@ -2115,6 +2171,12 @@ static UCS_CLASS_CLEANUP_FUNC(uct_ib_iface_t)
     ret = uct_ib_iface_destroy_comp_channel(self);
     if (ret != 0) {
         ucs_warn("ibv_destroy_comp_channel(comp_channel) returned %d: %m", ret);
+    }
+
+    if (self->fatal_async_ctx.cb != NULL) {
+        uct_ib_device_async_event_cancel(uct_ib_iface_device(self),
+                                         IBV_EVENT_DEVICE_FATAL, 0,
+                                         &self->fatal_async_ctx);
     }
 
 #if HAVE_DECL_IBV_EVENT_DEVICE_SPEED_CHANGE
@@ -2431,6 +2493,11 @@ ucs_status_t uct_ib_iface_pre_arm(uct_ib_iface_t *iface)
         return UCS_ERR_UNSUPPORTED;
     }
 
+    if (ucs_unlikely(uct_ib_iface_device(iface)->flags &
+                     UCT_IB_DEVICE_FAILED)) {
+        return UCS_ERR_NO_DEVICE;
+    }
+
     send_cq_count = 0;
     recv_cq_count = 0;
     do {
@@ -2448,9 +2515,12 @@ ucs_status_t uct_ib_iface_pre_arm(uct_ib_iface_t *iface)
     } while (res == 0);
 
     if (errno != EAGAIN) {
+        int err = errno;
         ucs_diag("ibv_get_cq_event(" UCT_IB_IFACE_FMT ") failed: %m",
                  UCT_IB_IFACE_ARG(iface));
-        return UCS_ERR_IO_ERROR;
+        return ((uct_ib_iface_device(iface)->flags & UCT_IB_DEVICE_FAILED) ||
+                (err == EIO) || (err == ENODEV)) ?
+               UCS_ERR_NO_DEVICE : UCS_ERR_IO_ERROR;
     }
 
     if (send_cq_count > 0) {
@@ -2479,9 +2549,13 @@ ucs_status_t uct_ib_iface_arm_cq(uct_ib_iface_t *iface,
 
     ret = ibv_req_notify_cq(iface->cq[dir], solicited_only);
     if (ret != 0) {
+        int err = errno;
         ucs_error("ibv_req_notify_cq("UCT_IB_IFACE_FMT", %d, sol=%d) failed: %m",
                   UCT_IB_IFACE_ARG(iface), dir, solicited_only);
-        return UCS_ERR_IO_ERROR;
+        return ((uct_ib_iface_device(iface)->flags & UCT_IB_DEVICE_FAILED) ||
+                (ret == EIO) || (ret == ENODEV) ||
+                (err == EIO) || (err == ENODEV)) ?
+               UCS_ERR_NO_DEVICE : UCS_ERR_IO_ERROR;
     }
     return UCS_OK;
 }

@@ -283,6 +283,8 @@ ucs_status_t uct_ud_iface_flush(uct_iface_h tl_iface, unsigned flags,
 
 ucs_status_t uct_ud_iface_complete_init(uct_ud_iface_t *iface);
 
+void uct_ud_iface_handle_device_fatal(uct_ib_iface_t *ib_iface);
+
 ucs_status_t
 uct_ud_iface_set_event_cb(uct_ud_iface_t *iface, ucs_async_event_cb_t event_cb);
 

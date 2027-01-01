@@ -322,16 +322,19 @@ typedef void (*uct_ib_iface_event_cq_func_t)(uct_ib_iface_t *iface,
 typedef void (*uct_ib_iface_handle_failure_func_t)(uct_ib_iface_t *iface, void *arg,
                                                    ucs_status_t status);
 
+typedef void (*uct_ib_iface_handle_device_fatal_func_t)(uct_ib_iface_t *iface);
+
 typedef ucs_status_t (*uct_ib_iface_set_ep_failed_func_t)(uct_ib_iface_t *iface, uct_ep_h ep,
                                                           ucs_status_t status);
 
 
 struct uct_ib_iface_ops {
-    uct_iface_internal_ops_t           super;
-    uct_ib_iface_create_cq_func_t      create_cq;
-    uct_ib_iface_destroy_cq_func_t     destroy_cq;
-    uct_ib_iface_event_cq_func_t       event_cq;
-    uct_ib_iface_handle_failure_func_t handle_failure;
+    uct_iface_internal_ops_t                super;
+    uct_ib_iface_create_cq_func_t           create_cq;
+    uct_ib_iface_destroy_cq_func_t          destroy_cq;
+    uct_ib_iface_event_cq_func_t            event_cq;
+    uct_ib_iface_handle_failure_func_t      handle_failure;
+    uct_ib_iface_handle_device_fatal_func_t handle_device_fatal;
 };
 
 
@@ -389,6 +392,7 @@ struct uct_ib_iface {
     } config;
 
     uct_ib_async_event_ctx_t  async_ctx;
+    uct_ib_async_event_wait_t fatal_async_ctx;
 
     uct_ib_iface_ops_t        *ops;
     UCS_STATS_NODE_DECLARE(stats)

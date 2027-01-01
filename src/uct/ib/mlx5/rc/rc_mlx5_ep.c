@@ -43,28 +43,20 @@ static ucs_status_t
 uct_rc_mlx5_ep_query_tx_token(uct_rc_mlx5_base_ep_t *ep, uct_ep_attr_t *ep_attr)
 {
 #if HAVE_DEVX
-    char in[UCT_IB_MLX5DV_ST_SZ_BYTES(query_qp_in)]   = {};
-    char out[UCT_IB_MLX5DV_ST_SZ_BYTES(query_qp_out)] = {};
     uct_rc_mlx5_tx_token_t *tx_token;
-    ucs_status_t status;
-    void *qpc;
 
     if (ep_attr->tx_token == NULL) {
         ucs_error("rc mlx5: tx token is NULL");
         return UCS_ERR_INVALID_PARAM;
     }
 
-    status = uct_ib_mlx5_devx_query_qp(&ep->tx.wq.super, in, sizeof(in), out,
-                                       sizeof(out));
-    if (status != UCS_OK) {
-        ucs_error("rc mlx5: ep %p failed to query tx token: %s", ep,
-                  ucs_status_string(status));
-        return status;
+    if (!(ep->super.flags & UCT_RC_EP_FLAG_CONNECTED)) {
+        ucs_error("rc mlx5: ep %p is not connected", ep);
+        return UCS_ERR_NOT_CONNECTED;
     }
 
-    qpc       = UCT_IB_MLX5DV_ADDR_OF(query_qp_out, out, qpc);
     tx_token  = ep_attr->tx_token;
-    *tx_token = htobe32(UCT_IB_MLX5DV_GET(qpc, qpc, remote_qpn));
+    *tx_token = htobe32(ep->remote_qpn);
 
     return UCS_OK;
 #else
@@ -821,6 +813,18 @@ ucs_status_t uct_rc_mlx5_base_ep_flush(uct_ep_h tl_ep, unsigned flags,
                                                UCT_FLUSH_FLAG_REMOTE),
                     "flush flags CANCEL and REMOTE are mutually exclusive");
 
+    if (ucs_unlikely((flags & UCT_FLUSH_FLAG_CANCEL) &&
+                     (uct_ib_iface_device(&iface->super.super)->flags &
+                      UCT_IB_DEVICE_FAILED))) {
+        ep->super.flags |= UCT_RC_EP_FLAG_FLUSH_CANCEL;
+        ep->flags       &= ~UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS;
+        uct_ib_mlx5_txwq_update_flags(&ep->tx.wq, UCT_IB_MLX5_TXWQ_FLAG_FAILED,
+                                      0);
+        uct_rc_mlx5_ep_purge_failed(&iface->super, ep, UCS_ERR_CANCELED);
+        UCT_TL_EP_STAT_FLUSH(&ep->super.super);
+        return UCS_OK;
+    }
+
     if (flags & UCT_FLUSH_FLAG_REMOTE) {
         UCT_RC_IFACE_CHECK_FLUSH_REMOTE(
                 uct_ib_md_is_flush_rkey_valid(ep->super.flush_rkey), ep,
@@ -866,6 +870,11 @@ ucs_status_t uct_rc_mlx5_base_ep_invalidate(uct_ep_h tl_ep,
 {
     UCT_RC_MLX5_BASE_EP_DECL(tl_ep, iface, ep);
     ucs_status_t status;
+
+    if (ucs_unlikely(uct_ib_iface_device(&iface->super.super)->flags &
+                     UCT_IB_DEVICE_FAILED)) {
+        return UCS_ERR_NO_DEVICE;
+    }
 
     UCT_RC_CHECK_TX_CQ_RES(&iface->super, &ep->super);
 
@@ -2380,6 +2389,7 @@ uct_rc_mlx5_ep_connect_to_ep_v2(uct_ep_h tl_ep,
         return status;
     }
 
+    ep->super.remote_qpn = qp_num;
     uct_rc_mlx5_txwq_set_path_mtu(&ep->super.tx.wq, path_mtu);
 
     ep->super.super.atomic_mr_offset = uct_ib_md_atomic_offset(
@@ -2607,8 +2617,9 @@ UCS_CLASS_INIT_FUNC(uct_rc_mlx5_base_ep_t, const uct_ep_params_t *params)
 
     UCS_CLASS_CALL_SUPER_INIT(uct_rc_ep_t, &iface->super,
                               self->tx.wq.super.qp_num, params);
-    self->flags   = 0;
-    self->ext_ctx = NULL;
+    self->flags      = 0;
+    self->remote_qpn = 0;
+    self->ext_ctx    = NULL;
 
     if (self->tx.wq.super.type == UCT_IB_MLX5_OBJ_TYPE_VERBS) {
         status = uct_rc_iface_qp_init(&iface->super,
@@ -2714,6 +2725,8 @@ UCS_CLASS_CLEANUP_FUNC(uct_rc_mlx5_ep_t)
 {
     uct_rc_mlx5_iface_common_t *iface = ucs_derived_of(
             self->super.super.super.super.iface, uct_rc_mlx5_iface_common_t);
+    int device_failed                 = !!(uct_ib_iface_device(&iface->super.super)->flags &
+                                           UCT_IB_DEVICE_FAILED);
     uct_rc_mlx5_iface_qp_cleanup_ctx_t *cleanup_ctx;
     uint16_t unreleased_cq_credits, unpolled_cqes, cq_credits;
 
@@ -2725,7 +2738,8 @@ UCS_CLASS_CLEANUP_FUNC(uct_rc_mlx5_ep_t)
     cleanup_ctx->ext_ctx = self->super.ext_ctx;
 
     uct_rc_txqp_purge_outstanding(&iface->super, &self->super.super.txqp,
-                                  UCS_ERR_CANCELED, self->super.tx.wq.sw_pi, 1);
+                                  UCS_ERR_CANCELED, self->super.tx.wq.sw_pi,
+                                  !device_failed);
     if ((self->super.ext_ctx != NULL) && (iface->ext_ops->ep_cleanup != NULL)) {
         iface->ext_ops->ep_cleanup(self->super.ext_ctx);
     }
@@ -2736,17 +2750,23 @@ UCS_CLASS_CLEANUP_FUNC(uct_rc_mlx5_ep_t)
 #endif
 
     ucs_assert(self->mp.free == 1);
-    (void)uct_ib_mlx5_modify_qp_state(&iface->super.super,
-                                      &self->super.tx.wq.super, IBV_QPS_ERR);
+    if (!device_failed) {
+        (void)uct_ib_mlx5_modify_qp_state(&iface->super.super,
+                                          &self->super.tx.wq.super, IBV_QPS_ERR);
+    }
 
     /* Keep only one unreleased CQ credit per WQE, so we will not have CQ
        overflow. These CQ credits will be released by error CQE handler. */
     unreleased_cq_credits = self->super.tx.wq.prev_sw_pi -
                             self->super.tx.wq.hw_ci;
-    unpolled_cqes = uct_ib_mlx5_txwq_num_posted_wqes(&self->super.tx.wq,
-                                                     unreleased_cq_credits);
-    ucs_assert(unreleased_cq_credits >= unpolled_cqes);
-    cq_credits = unreleased_cq_credits - unpolled_cqes;
+    if (device_failed) {
+        cq_credits = unreleased_cq_credits;
+    } else {
+        unpolled_cqes = uct_ib_mlx5_txwq_num_posted_wqes(&self->super.tx.wq,
+                                                         unreleased_cq_credits);
+        ucs_assert(unreleased_cq_credits >= unpolled_cqes);
+        cq_credits = unreleased_cq_credits - unpolled_cqes;
+    }
 
     uct_rc_ep_cleanup_qp(&self->super.super, &cleanup_ctx->super,
                          self->super.tx.wq.super.qp_num, cq_credits);

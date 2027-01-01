@@ -870,6 +870,12 @@ static void uct_ud_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg
     uct_ud_mlx5_iface_t *iface = ucs_derived_of(ib_iface, uct_ud_mlx5_iface_t);
 
     ucs_assert(status != UCS_ERR_ENDPOINT_TIMEOUT);
+    if (uct_ib_iface_device(ib_iface)->flags & UCT_IB_DEVICE_FAILED) {
+        uct_ib_mlx5_completion_with_err(ib_iface, arg, &iface->tx.wq,
+                                        UCS_LOG_LEVEL_DIAG);
+        return;
+    }
+
     /* Local side failure - treat as fatal */
     uct_ib_mlx5_completion_with_err(ib_iface, arg, &iface->tx.wq,
                                     UCS_LOG_LEVEL_FATAL);
@@ -890,10 +896,11 @@ static uct_ud_iface_ops_t uct_ud_mlx5_iface_ops = {
             .ep_activate            = (uct_ep_activate_func_t)ucs_empty_function_return_success,
             .ep_outstanding_purge   = (uct_ep_outstanding_purge_func_t)ucs_empty_function_return_unsupported
         },
-        .create_cq      = uct_ud_mlx5_create_cq,
-        .destroy_cq     = uct_ib_verbs_destroy_cq,
-        .event_cq       = uct_ud_mlx5_iface_event_cq,
-        .handle_failure = uct_ud_mlx5_iface_handle_failure,
+        .create_cq           = uct_ud_mlx5_create_cq,
+        .destroy_cq          = uct_ib_verbs_destroy_cq,
+        .event_cq            = uct_ud_mlx5_iface_event_cq,
+        .handle_failure      = uct_ud_mlx5_iface_handle_failure,
+        .handle_device_fatal = uct_ud_iface_handle_device_fatal,
     },
     .async_progress          = uct_ud_mlx5_iface_async_progress,
     .send_ctl                = uct_ud_mlx5_ep_send_ctl,

@@ -80,6 +80,10 @@ ucs_status_t uct_rc_mlx5_iface_devx_pre_arm(uct_rc_mlx5_iface_common_t *iface)
     struct mlx5dv_devx_async_event_hdr event;
     int ret;
 
+    if (ucs_unlikely(md->dev.flags & UCT_IB_DEVICE_FAILED)) {
+        return UCS_ERR_NO_DEVICE;
+    }
+
     status = UCS_OK;
     for (;;) {
         ret = mlx5dv_devx_get_event(iface->cq_event_channel, &event,
@@ -93,9 +97,12 @@ ucs_status_t uct_rc_mlx5_iface_devx_pre_arm(uct_rc_mlx5_iface_common_t *iface)
     }
 
     if (errno != EAGAIN) {
+        int err = errno;
         ucs_warn("mlx5dv_devx_get_event(CQ) failed on %s: %m",
                  ibv_get_device_name(md->dev.ibv_context->device));
-        status = UCS_ERR_IO_ERROR;
+        status = ((md->dev.flags & UCT_IB_DEVICE_FAILED) ||
+                  (err == EIO) || (err == ENODEV)) ?
+                 UCS_ERR_NO_DEVICE : UCS_ERR_IO_ERROR;
     }
 
     return status;

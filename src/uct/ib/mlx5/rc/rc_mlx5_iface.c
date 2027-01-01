@@ -184,45 +184,44 @@ static ucs_status_t uct_rc_mlx5_iface_query(uct_iface_h tl_iface, uct_iface_attr
     return UCS_OK;
 }
 
-void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
-                                      ucs_status_t ep_status)
+void uct_rc_mlx5_ep_purge_failed(uct_rc_iface_t *iface,
+                                 uct_rc_mlx5_base_ep_t *ep,
+                                 ucs_status_t status)
 {
-    struct mlx5_cqe64 *cqe = arg;
-    uct_rc_iface_t *iface  = ucs_derived_of(ib_iface, uct_rc_iface_t);
-    unsigned qp_num = ntohl(cqe->sop_drop_qpn) & UCS_MASK(UCT_IB_QPN_ORDER);
-    uct_rc_mlx5_base_ep_t *ep = ucs_derived_of(uct_rc_iface_lookup_ep(iface,
-                                                                      qp_num),
-                                               uct_rc_mlx5_base_ep_t);
-    uint16_t pi               = ntohs(cqe->wqe_counter);
-#if UCS_ENABLE_ASSERT
-    uct_iface_attr_v2_t iface_attr;
-    ucs_status_t query_status;
-#endif
-    ucs_log_level_t log_lvl;
-    ucs_status_t status;
-
-    if (ep == NULL) {
-        ucs_diag("ignoring failure on removed qpn 0x%x wqe[%d]", qp_num, pi);
-        uct_rc_iface_add_cq_credits(iface, 1);
-        goto out;
+    uct_rc_txqp_purge_outstanding(iface, &ep->super.txqp, status,
+                                  ep->tx.wq.prev_sw_pi, 0);
+    uct_rc_mlx5_ep_update_tx_qp_res(ep, ep->tx.wq.prev_sw_pi);
+    if (ep->tx.wq.prev_sw_pi != ep->tx.wq.hw_ci) {
+        uct_rc_mlx5_iface_update_tx_cq_res(iface, ep, ep->tx.wq.prev_sw_pi);
     }
+}
 
+static void
+uct_rc_mlx5_iface_ep_prepare_failure(uct_rc_iface_t *iface,
+                                     uct_rc_mlx5_base_ep_t *ep)
+{
     ucs_arbiter_group_purge(&iface->tx.arbiter, &ep->super.arb_group,
                             uct_rc_ep_arbiter_purge_internal_cb, NULL);
     uct_rc_ep_schedule_pending(&ep->super);
     uct_ib_mlx5_txwq_update_flags(&ep->tx.wq, UCT_IB_MLX5_TXWQ_FLAG_FAILED, 0);
+}
 
-    if (ep->super.flags & (UCT_RC_EP_FLAG_ERR_HANDLER_INVOKED |
-                           UCT_RC_EP_FLAG_FLUSH_CANCEL)) {
-        goto out_update_tx_res;
-    }
+static ucs_status_t
+uct_rc_mlx5_iface_ep_invoke_err_handler(uct_rc_iface_t *iface,
+                                        uct_rc_mlx5_base_ep_t *ep,
+                                        ucs_status_t ep_status)
+{
+#if UCS_ENABLE_ASSERT
+    uct_iface_attr_v2_t iface_attr;
+    ucs_status_t query_status;
+#endif
+    ucs_status_t status;
 
     ep->super.flags |= UCT_RC_EP_FLAG_ERR_HANDLER_INVOKED;
     uct_rc_fc_restore_wnd(iface, &ep->super.fc);
 
-    status  = uct_iface_handle_ep_err(&iface->super.super.super,
-                                      &ep->super.super.super, ep_status);
-
+    status = uct_iface_handle_ep_err(&iface->super.super.super,
+                                     &ep->super.super.super, ep_status);
     if (status == UCS_INPROGRESS) {
 #if UCS_ENABLE_ASSERT
         iface_attr.field_mask = UCT_IFACE_ATTR_FIELD_CAP_FLAGS;
@@ -241,14 +240,41 @@ void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
 
         ucs_debug("ep %p outstanding WQE range (%u, %u)", ep, ep->tx.wq.ft_ci,
                   ep->tx.wq.sw_pi);
-
-        log_lvl = uct_base_iface_failure_log_level(&ib_iface->super, UCS_OK,
-                                                   ep_status);
-    } else {
-        log_lvl = uct_base_iface_failure_log_level(&ib_iface->super, status,
-                                                   ep_status);
     }
 
+    return status;
+}
+
+void uct_rc_mlx5_iface_handle_failure(uct_ib_iface_t *ib_iface, void *arg,
+                                      ucs_status_t ep_status)
+{
+    struct mlx5_cqe64 *cqe = arg;
+    uct_rc_iface_t *iface  = ucs_derived_of(ib_iface, uct_rc_iface_t);
+    unsigned qp_num = ntohl(cqe->sop_drop_qpn) & UCS_MASK(UCT_IB_QPN_ORDER);
+    uct_rc_mlx5_base_ep_t *ep = ucs_derived_of(uct_rc_iface_lookup_ep(iface,
+                                                                      qp_num),
+                                               uct_rc_mlx5_base_ep_t);
+    uint16_t pi               = ntohs(cqe->wqe_counter);
+    ucs_log_level_t log_lvl;
+    ucs_status_t status;
+
+    if (ep == NULL) {
+        ucs_diag("ignoring failure on removed qpn 0x%x wqe[%d]", qp_num, pi);
+        uct_rc_iface_add_cq_credits(iface, 1);
+        goto out;
+    }
+
+    uct_rc_mlx5_iface_ep_prepare_failure(iface, ep);
+
+    if (ep->super.flags & (UCT_RC_EP_FLAG_ERR_HANDLER_INVOKED |
+                           UCT_RC_EP_FLAG_FLUSH_CANCEL)) {
+        goto out_update_tx_res;
+    }
+
+    status  = uct_rc_mlx5_iface_ep_invoke_err_handler(iface, ep, ep_status);
+    log_lvl = uct_base_iface_failure_log_level(
+            &ib_iface->super, (status == UCS_INPROGRESS) ? UCS_OK : status,
+            ep_status);
     uct_ib_mlx5_completion_with_err(ib_iface, arg, &ep->tx.wq, log_lvl);
 
 out_update_tx_res:
@@ -260,6 +286,52 @@ out_update_tx_res:
     uct_rc_mlx5_iface_update_tx_cq_res(iface, ep, pi);
 
 out:
+    uct_rc_iface_arbiter_dispatch(iface);
+}
+
+static void uct_rc_mlx5_iface_handle_device_fatal(uct_ib_iface_t *ib_iface)
+{
+    uct_rc_iface_t *iface = ucs_derived_of(ib_iface, uct_rc_iface_t);
+    UCS_LIST_HEAD(ep_list);
+    uct_rc_mlx5_base_ep_t *ep;
+    uct_rc_ep_t *rc_ep;
+    ucs_log_level_t log_lvl;
+    ucs_status_t status;
+
+    uct_base_iface_progress_disable(&ib_iface->super.super,
+                                    UCT_PROGRESS_SEND | UCT_PROGRESS_RECV |
+                                    UCT_PROGRESS_THREAD_SAFE);
+
+    ucs_list_splice_tail(&ep_list, &iface->ep_list);
+    ucs_list_head_init(&iface->ep_list);
+    while (!ucs_list_is_empty(&ep_list)) {
+        rc_ep = ucs_list_extract_head(&ep_list, uct_rc_ep_t, list);
+        ucs_list_add_tail(&iface->ep_list, &rc_ep->list);
+        ep = ucs_derived_of(rc_ep, uct_rc_mlx5_base_ep_t);
+
+        uct_rc_mlx5_iface_ep_prepare_failure(iface, ep);
+
+        if (!(ep->super.flags & (UCT_RC_EP_FLAG_ERR_HANDLER_INVOKED |
+                                 UCT_RC_EP_FLAG_FLUSH_CANCEL))) {
+            status = uct_rc_mlx5_iface_ep_invoke_err_handler(iface, ep,
+                                                             UCS_ERR_NO_DEVICE);
+            if ((status != UCS_OK) && (status != UCS_INPROGRESS)) {
+                log_lvl = uct_base_iface_failure_log_level(&ib_iface->super,
+                                                           status,
+                                                           UCS_ERR_NO_DEVICE);
+                ucs_log(log_lvl,
+                        "ep %p on " UCT_IB_IFACE_FMT ": device fatal error",
+                        ep, UCT_IB_IFACE_ARG(ib_iface));
+            }
+        }
+
+        if (!(ep->flags & UCT_RC_MLX5_EP_FLAG_ERR_HANDLER_INPROGRESS)) {
+            uct_rc_mlx5_ep_purge_failed(iface, ep, UCS_ERR_NO_DEVICE);
+        } else if (ep->tx.wq.prev_sw_pi != ep->tx.wq.hw_ci) {
+            uct_rc_mlx5_iface_update_tx_cq_res(iface, ep, ep->tx.wq.prev_sw_pi);
+        }
+    }
+
     uct_rc_iface_arbiter_dispatch(iface);
 }
 
@@ -1296,10 +1368,11 @@ static uct_rc_iface_ops_t uct_rc_mlx5_iface_ops = {
             .iface_set_ep_event_handler = uct_base_iface_set_ep_event_handler,
             .ep_activate                = uct_rc_mlx5_ep_activate
         },
-        .create_cq      = uct_rc_mlx5_iface_common_create_cq,
-        .destroy_cq     = uct_rc_mlx5_iface_common_destroy_cq,
-        .event_cq       = uct_rc_mlx5_iface_common_event_cq,
-        .handle_failure = uct_rc_mlx5_iface_handle_failure,
+        .create_cq           = uct_rc_mlx5_iface_common_create_cq,
+        .destroy_cq          = uct_rc_mlx5_iface_common_destroy_cq,
+        .event_cq            = uct_rc_mlx5_iface_common_event_cq,
+        .handle_failure      = uct_rc_mlx5_iface_handle_failure,
+        .handle_device_fatal = uct_rc_mlx5_iface_handle_device_fatal,
     },
     .init_rx         = uct_rc_mlx5_iface_init_rx,
     .cleanup_rx      = uct_rc_mlx5_iface_cleanup_rx,
