@@ -541,6 +541,7 @@ typedef struct ucp_ep_lane_tf {
     uint8_t                rx_len;
     uint8_t                state;
     uint8_t                purged;
+    uint8_t                rx_unrecoverable;
 } ucp_ep_lane_tf_t;
 
 
@@ -592,6 +593,9 @@ typedef struct ucp_ep_ext {
     uint16_t                      tf_request_id;
     uint32_t                      lane_generation; /* Incremented whenever a lane
                                                        is updated */
+    /* Lanes reported permanently unrecoverable by the peer (e.g. peer device
+     * hardware failure), so recovery does not poll or rebuild them. */
+    ucp_lane_map_t                unrecoverable_lanes;
     ucs_ptr_map_key_t             local_ep_id;   /* Local EP ID */
     ucs_ptr_map_key_t             remote_ep_id;  /* Remote EP ID */
     ucp_err_handler_cb_t          err_cb;        /* Error handler */
@@ -1282,9 +1286,28 @@ void ucp_ep_tf_save_rx(ucp_ep_h ep, ucp_lane_index_t lane, uint32_t request_id,
  * other lane stays held, so a later reply can still read that transport
  * endpoint while building the ACK token.
  */
+ucp_lane_map_t
+ucp_ep_get_failed_wiface_lane_mask(ucp_ep_h ep, ucp_lane_map_t lanes);
+
+
+/**
+ * Mark @a lanes as permanently unrecoverable on the peer. Any held lane in
+ * @a lanes without a stored RX token is scheduled for safe fallback purge.
+ */
+void ucp_ep_tf_mark_unrecoverable(ucp_ep_h ep, ucp_lane_map_t lanes);
+
+
+/**
+ * Clear the peer-unrecoverable flag for @a lanes once the peer reports them
+ * recoverable again.
+ */
+void ucp_ep_tf_clear_unrecoverable(ucp_ep_h ep, ucp_lane_map_t lanes);
+
+
 void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
                                        uint32_t request_id, int from_ack,
-                                       ucp_lane_map_t release_lanes);
+                                       ucp_lane_map_t release_lanes,
+                                       ucp_lane_map_t unrecoverable_lanes);
 
 
 /**

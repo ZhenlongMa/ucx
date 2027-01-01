@@ -180,9 +180,11 @@ typedef struct ucp_wireup_msg_tokens_info_t {
     uint32_t request_id;
     /* uint8_t tx_lengths[popcount(provided_lane_map)] followed by the TX
      * tokens, then uint8_t rx_lengths[popcount(requested_lane_map)] followed by
-     * the RX tokens, then the packed addresses. A zero length means that lane
-     * has no token. TX tokens belong to provided lanes and RX tokens to
-     * requested lanes. */
+     * the RX tokens, then (for dst_version >=
+     * UCP_MIN_DST_VERSION_WIREUP_UNRECOVERABLE_LANES) a ucp_lane_map_t of
+     * lanes whose backing device permanently failed on the sender, then the
+     * packed addresses. A zero length means that lane has no token. TX tokens
+     * belong to provided lanes and RX tokens to requested lanes. */
 } UCS_S_PACKED ucp_wireup_msg_tokens_info_t;
 
 
@@ -314,7 +316,8 @@ typedef struct ucp_wireup_lane_token {
 void ucp_wireup_send_lanes_addr_msg(
         ucp_ep_h ep, uint8_t msg_type, ucp_lane_map_t requested_lane_map,
         ucp_lane_map_t provided_lane_map, uint32_t request_id,
-        const ucp_wireup_lane_token_t *rx_tokens);
+        const ucp_wireup_lane_token_t *rx_tokens,
+        ucp_lane_map_t unrecoverable_lane_map);
 
 
 /* Drop @a lanes from a parked LANES_ADDR reply. The reply is sent once

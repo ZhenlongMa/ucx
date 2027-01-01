@@ -284,6 +284,7 @@ static ucp_ep_h ucp_ep_allocate(ucp_worker_h worker, const char *peer_name)
     ep->ext->peer_mem                     = NULL;
     ep->ext->unflushed_lanes              = 0;
     ep->ext->lane_generation              = 0;
+    ep->ext->unrecoverable_lanes          = 0;
     ep->ext->fence_seq                    = 0;
     ep->ext->uct_eps                      = NULL;
     ep->ext->flush_sys_dev_map            = 0;
@@ -2464,9 +2465,25 @@ static ucp_lane_map_t ucp_ep_get_failed_wiface_lanes(ucp_ep_h ep)
     return failed_lanes;
 }
 
+ucp_lane_map_t
+ucp_ep_get_failed_wiface_lane_mask(ucp_ep_h ep, ucp_lane_map_t lanes)
+{
+    ucp_lane_map_t failed_lanes = 0;
+    ucp_lane_index_t lane;
+
+    ucs_for_each_bit(lane, lanes) {
+        if (ucp_ep_lane_wiface_is_failed(ep, lane)) {
+            failed_lanes |= UCS_BIT(lane);
+        }
+    }
+
+    return failed_lanes;
+}
+
 static ucp_lane_map_t ucp_ep_get_recoverable_failed_lanes(ucp_ep_h ep)
 {
-    ucp_lane_map_t failed      = ucp_ep_get_failed_lanes(ep);
+    ucp_lane_map_t failed      = ucp_ep_get_failed_lanes(ep) &
+                                 ~ep->ext->unrecoverable_lanes;
     ucp_lane_map_t recoverable = 0;
     ucp_lane_index_t lane;
 
@@ -2589,7 +2606,8 @@ static int ucp_ep_recovery_send_request(ucp_ep_h ep, ucp_lane_map_t lanes)
 
     ucp_ep_tf_set_request_id(ep, send_lanes, ep->ext->tf_request_id);
     ucp_wireup_send_lanes_addr_msg(ep, UCP_WIREUP_MSG_LANES_ADDR_REQUEST, 0,
-                                   send_lanes, ep->ext->tf_request_id, NULL);
+                                   send_lanes, ep->ext->tf_request_id, NULL,
+                                   token_only_lanes);
     return 1;
 }
 
@@ -2741,6 +2759,22 @@ int ucp_ep_recovery_progress(ucp_ep_h ep)
     }
 
     ucs_assert(ucp_ep_config(ep)->key.am_lane != UCP_NULL_LANE);
+
+    if (ep->ext->unrecoverable_lanes != 0) {
+        ucp_lane_map_t unrecoverable_wireup = 0;
+        ucp_lane_map_t unrecoverable        = ep->ext->unrecoverable_lanes &
+                                              ucp_ep_get_failed_lanes(ep);
+
+        ucs_for_each_bit(lane, unrecoverable) {
+            if (ucp_wireup_ep_test(ucp_ep_get_lane(ep, lane))) {
+                unrecoverable_wireup |= UCS_BIT(lane);
+            }
+        }
+        if (unrecoverable_wireup != 0) {
+            ucp_ep_discard_lanes(ep, unrecoverable_wireup, UCS_ERR_NO_DEVICE,
+                                 ep->cfg_index);
+        }
+    }
 
     recoverable = ucp_ep_get_recoverable_failed_lanes(ep);
     held        = ucp_ep_tf_held_lanes(ep);
@@ -3213,16 +3247,16 @@ ucs_status_t ucp_ep_tf_derive_rx(ucp_ep_h ep, ucp_lane_index_t lane,
     *rx_token_p = NULL;
     *rx_len_p   = 0;
 
+    wiface = ucp_worker_iface(ep->worker, ucp_ep_get_rsc_index(ep, lane));
+    if ((wiface != NULL) && ucp_worker_iface_is_failed(wiface)) {
+        return UCS_ERR_NO_DEVICE;
+    }
+
     /* The request path derives only while the lane is held or invalidated.
      * A reply resolves the transport endpoint from the TX token after that
      * record is released. */
     if (require_open && !ucp_ep_tf_exchange_open(ep, lane)) {
         return UCS_ERR_UNSUPPORTED;
-    }
-
-    wiface = ucp_worker_iface(ep->worker, ucp_ep_get_rsc_index(ep, lane));
-    if ((wiface != NULL) && ucp_worker_iface_is_failed(wiface)) {
-        return UCS_ERR_NO_DEVICE;
     }
 
     if ((tx_token == NULL) || (tx_len == 0) || (wiface == NULL) ||
@@ -3327,11 +3361,12 @@ static void ucp_ep_tf_lane_release(ucp_ep_h ep, ucp_ep_lane_tf_t *tf)
                   tf->uct_ep, (unsigned)tf->state, tf->request_id, tf->peer_id);
     }
 
-    tf->uct_ep     = NULL;
-    tf->state      = UCP_EP_TF_LANE_EMPTY;
-    tf->purged     = 0;
-    tf->request_id = 0;
-    tf->peer_id    = 0;
+    tf->uct_ep           = NULL;
+    tf->state            = UCP_EP_TF_LANE_EMPTY;
+    tf->purged           = 0;
+    tf->rx_unrecoverable = 0;
+    tf->request_id       = 0;
+    tf->peer_id          = 0;
     ucp_ep_tf_free_tokens(tf);
     if (tf->deactivate_cfg_index != UCP_WORKER_CFG_INDEX_NULL) {
         ucp_ep_config_deactivate_worker_ifaces(ep->worker,
@@ -3484,6 +3519,101 @@ ucp_ep_tf_purge_cancel(ucp_ep_h ep, ucp_lane_index_t lane, ucp_ep_lane_tf_t *tf)
     tf->uct_ep = NULL;
 }
 
+typedef struct {
+    ucp_ep_h ep;
+    int      has_non_idempotent;
+} ucp_ep_tf_fallback_ctx_t;
+
+static int ucp_ep_tf_op_is_idempotent(uct_ep_operation_t operation)
+{
+    switch (operation) {
+    case UCT_EP_OP_PUT_SHORT:
+    case UCT_EP_OP_PUT_BCOPY:
+    case UCT_EP_OP_PUT_ZCOPY:
+    case UCT_EP_OP_PUT_SGL_ZCOPY:
+    case UCT_EP_OP_GET_BCOPY:
+    case UCT_EP_OP_GET_ZCOPY:
+    case UCT_EP_OP_GET_SGL_ZCOPY:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void
+ucp_ep_tf_outstanding_fallback_cb(const uct_ep_op_info_t *op_info, void *arg)
+{
+    ucp_ep_tf_fallback_ctx_t *ctx = arg;
+    int has_comp                  = (op_info->field_mask &
+                                     UCT_EP_OP_INFO_FIELD_COMP) &&
+                                    (op_info->comp != NULL);
+    ucs_status_t status;
+
+    if (ctx->has_non_idempotent ||
+        !ucp_ep_tf_op_is_idempotent(op_info->operation)) {
+        if (!ctx->has_non_idempotent) {
+            ucs_diag("ep %p: cannot safely replay non-idempotent op %s "
+                     "without peer rx token",
+                     ctx->ep, uct_ep_operation_names[op_info->operation]);
+            ctx->has_non_idempotent = 1;
+        }
+        if (has_comp) {
+            ucp_invoke_uct_completion(op_info->comp, UCS_ERR_ENDPOINT_TIMEOUT);
+        }
+        return;
+    }
+
+    status = ucp_proto_repost_submit(ctx->ep, op_info);
+    if (status == UCS_OK) {
+        return;
+    }
+
+    if ((status == UCS_ERR_CANCELED) && has_comp) {
+        ucp_invoke_uct_completion(op_info->comp, UCS_ERR_CANCELED);
+        return;
+    }
+
+    ucs_diag("ep %p: failed to replay idempotent op %s without peer rx "
+             "token: %s",
+             ctx->ep, uct_ep_operation_names[op_info->operation],
+             ucs_status_string(status));
+    ctx->has_non_idempotent = 1;
+    if (has_comp) {
+        ucp_invoke_uct_completion(op_info->comp, UCS_ERR_ENDPOINT_TIMEOUT);
+    }
+}
+
+static ucs_status_t
+ucp_ep_tf_purge_fallback(ucp_ep_h ep, ucp_lane_index_t lane,
+                         ucp_ep_lane_tf_t *tf, int *has_non_idempotent_p)
+{
+    ucp_ep_tf_fallback_ctx_t ctx = {
+        .ep                 = ep,
+        .has_non_idempotent = 0
+    };
+    uct_ep_outstanding_purge_params_t params;
+    ucs_status_t status;
+
+    ucs_diag("ep %p: lane %d: peer rx token permanently unavailable, "
+             "purging outstanding on uct_ep %p with idempotent fallback",
+             ep, lane, tf->uct_ep);
+
+    params.field_mask = UCT_EP_OUTSTANDING_FIELD_CB |
+                        UCT_EP_OUTSTANDING_FIELD_ARG;
+    params.cb         = ucp_ep_tf_outstanding_fallback_cb;
+    params.arg        = &ctx;
+
+    status = uct_ep_outstanding_purge(tf->uct_ep, &params);
+    if (status != UCS_OK) {
+        ucs_error("ep %p: fallback outstanding purge on lane %d failed: %s",
+                  ep, lane, ucs_status_string(status));
+        return status;
+    }
+
+    *has_non_idempotent_p = ctx.has_non_idempotent;
+    return UCS_OK;
+}
+
 static ucs_status_t
 ucp_ep_tf_purge_lane(ucp_ep_h ep, ucp_lane_index_t lane, ucp_ep_lane_tf_t *tf)
 {
@@ -3508,15 +3638,56 @@ ucp_ep_tf_purge_lane(ucp_ep_h ep, ucp_lane_index_t lane, ucp_ep_lane_tf_t *tf)
     return status;
 }
 
+void ucp_ep_tf_mark_unrecoverable(ucp_ep_h ep, ucp_lane_map_t lanes)
+{
+    ucp_ep_lane_tf_t *tf;
+    ucp_lane_index_t lane;
+
+    if (lanes == 0) {
+        return;
+    }
+
+    ep->ext->unrecoverable_lanes |= lanes;
+    ucs_debug("ep %p: marked peer unrecoverable lanes 0x%" PRIx64
+              " (total 0x%" PRIx64 ")",
+              ep, (uint64_t)lanes, (uint64_t)ep->ext->unrecoverable_lanes);
+
+    ucs_for_each_bit(lane, lanes) {
+        tf = ucp_ep_tf_get(ep, lane);
+        if (tf == NULL) {
+            continue;
+        }
+
+        if ((tf->state == UCP_EP_TF_LANE_INVALIDATED) ||
+            ((tf->state == UCP_EP_TF_LANE_HELD) && !tf->purged)) {
+            tf->rx_unrecoverable = 1;
+            if (tf->state == UCP_EP_TF_LANE_HELD) {
+                ucp_ep_tf_schedule_token_purge(ep, lane);
+            }
+        }
+    }
+}
+
+void ucp_ep_tf_clear_unrecoverable(ucp_ep_h ep, ucp_lane_map_t lanes)
+{
+    if (lanes == 0) {
+        return;
+    }
+
+    ep->ext->unrecoverable_lanes &= ~lanes;
+}
+
 void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
                                        uint32_t request_id, int from_ack,
-                                       ucp_lane_map_t release_lanes)
+                                       ucp_lane_map_t release_lanes,
+                                       ucp_lane_map_t unrecoverable_lanes)
 {
     ucp_ep_recovery_arg_t *arg;
     ucp_ep_lane_tf_t *tf;
     ucp_lane_index_t lane;
     ucs_status_t status;
     uint32_t expect;
+    int is_unrecoverable;
 
     ucs_for_each_bit(lane, lanes) {
         tf = ucp_ep_tf_get(ep, lane);
@@ -3539,15 +3710,29 @@ void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
             continue;
         }
 
+        is_unrecoverable = ((unrecoverable_lanes & UCS_BIT(lane)) != 0) ||
+                           tf->rx_unrecoverable;
+        if (is_unrecoverable) {
+            ep->ext->unrecoverable_lanes |= UCS_BIT(lane);
+            tf->rx_unrecoverable          = 1;
+        }
+
         if (tf->purged) {
             ucs_trace("ep %p: lane %d already purged uct_ep %p", ep, lane,
                       tf->uct_ep);
         } else {
             /* A missing token can mean the query failed, not that the
              * transport endpoint is gone. Replaying every send would
-             * duplicate operations the peer already completed. */
+             * duplicate operations the peer already completed. Only when the
+             * peer explicitly signals permanent device failure do we degrade
+             * to safe fallback purge on the worker progress thread. */
             if (tf->rx_token == NULL) {
-                ucs_debug("ep %p: lane %d: no rx token, skip purge", ep, lane);
+                if (is_unrecoverable) {
+                    ucp_ep_tf_schedule_token_purge(ep, lane);
+                } else {
+                    ucs_debug("ep %p: lane %d: no rx token, skip purge", ep,
+                              lane);
+                }
                 continue;
             }
 
@@ -3564,11 +3749,11 @@ void ucp_ep_tf_lanes_purge_outstanding(ucp_ep_h ep, ucp_lane_map_t lanes,
 
         /* The ACK token is the transport endpoint's receive position.
          * Destroying the endpoint before that token is sent leaves the peer
-         * held forever. A permanently failed local iface can never derive an
-         * RX token for the peer, so release it as soon as its outstanding
-         * operations are purged. */
+         * held forever. A permanently failed local iface or permanently
+         * unrecoverable peer lane can never complete a token ACK exchange, so
+         * release it as soon as its outstanding operations are purged. */
         if (!(release_lanes & UCS_BIT(lane)) &&
-            !ucp_ep_lane_wiface_is_failed(ep, lane)) {
+            !ucp_ep_lane_wiface_is_failed(ep, lane) && !is_unrecoverable) {
             ucs_debug("ep %p: lane %d keep uct_ep %p until the ACK token", ep,
                       lane, tf->uct_ep);
             continue;
@@ -3695,11 +3880,12 @@ static ucs_status_t ucp_ep_tf_detach(ucp_ep_h ep, ucp_lane_index_t lane)
     if (status != UCS_OK) {
         /* Last AM lane, no live lane left, or the new endpoint config could
          * not be created. Leave the UCT ep on the lane for software discard. */
-        tf->uct_ep     = NULL;
-        tf->state      = UCP_EP_TF_LANE_EMPTY;
-        tf->purged     = 0;
-        tf->request_id = 0;
-        tf->peer_id    = 0;
+        tf->uct_ep           = NULL;
+        tf->state            = UCP_EP_TF_LANE_EMPTY;
+        tf->purged           = 0;
+        tf->rx_unrecoverable = 0;
+        tf->request_id       = 0;
+        tf->peer_id          = 0;
         ucp_ep_tf_free_tokens(tf);
         return status;
     }
@@ -3904,6 +4090,7 @@ static unsigned ucp_ep_tf_purge_held_progress(void *arg)
     ucp_ep_h ep                      = purge_arg->ep;
     ucp_lane_index_t lane            = purge_arg->lane;
     ucp_worker_h worker              = ep->worker;
+    int has_non_idempotent           = 0;
     ucp_ep_lane_tf_t *tf;
     ucs_status_t status;
 
@@ -3913,17 +4100,39 @@ static unsigned ucp_ep_tf_purge_held_progress(void *arg)
 
     tf = ucp_ep_tf_get(ep, lane);
     if ((tf == NULL) || (tf->state != UCP_EP_TF_LANE_HELD) ||
-        (tf->uct_ep == NULL) || (tf->rx_token == NULL) || tf->purged) {
+        (tf->uct_ep == NULL) || tf->purged ||
+        ((tf->rx_token == NULL) && !tf->rx_unrecoverable)) {
         goto out;
     }
 
-    status = ucp_ep_tf_purge_lane(ep, lane, tf);
+    if (tf->rx_token != NULL) {
+        status = ucp_ep_tf_purge_lane(ep, lane, tf);
+    } else if (ep->flags & UCP_EP_FLAG_FAILED) {
+        ucp_ep_tf_purge_cancel(ep, lane, tf);
+        ucp_ep_tf_lane_release(ep, tf);
+        goto out;
+    } else {
+        status = ucp_ep_tf_purge_fallback(ep, lane, tf, &has_non_idempotent);
+    }
     if (status != UCS_OK) {
         goto out;
     }
 
+    tf->purged = 1;
     uct_ep_destroy(tf->uct_ep);
     ucp_ep_tf_lane_release(ep, tf);
+
+    if (has_non_idempotent) {
+        ucp_ep_set_lanes_failed(ep, 0, UCS_ERR_ENDPOINT_TIMEOUT);
+        goto out;
+    }
+
+    if ((ep->ext->unrecoverable_lanes & UCS_BIT(lane)) &&
+        ucp_wireup_ep_test(ucp_ep_get_lane(ep, lane))) {
+        ucp_ep_discard_lanes(ep, UCS_BIT(lane), UCS_ERR_NO_DEVICE,
+                             ep->cfg_index);
+    }
+
     ucp_ep_tf_resume(ep);
 
 out:
@@ -3954,7 +4163,8 @@ void ucp_ep_tf_schedule_token_purge(ucp_ep_h ep, ucp_lane_index_t lane)
     ucp_ep_tf_purge_arg_t *purge_arg;
 
     if ((tf == NULL) || (tf->state != UCP_EP_TF_LANE_HELD) ||
-        (tf->uct_ep == NULL) || (tf->rx_token == NULL) || tf->purged) {
+        (tf->uct_ep == NULL) || tf->purged ||
+        ((tf->rx_token == NULL) && !tf->rx_unrecoverable)) {
         return;
     }
 

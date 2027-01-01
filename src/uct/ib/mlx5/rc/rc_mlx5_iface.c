@@ -1206,6 +1206,10 @@ uct_rc_mlx5_iface_query_rx_token(uct_iface_h tl_iface,
 
     tx_token   = iface_attr->tx_token;
     iface      = ucs_derived_of(tl_iface, uct_rc_iface_t);
+    if (uct_ib_iface_device(&iface->super)->flags & UCT_IB_DEVICE_FAILED) {
+        return UCS_ERR_NO_DEVICE;
+    }
+
     remote_qpn = be32toh(*tx_token);
     if (remote_qpn >= UCS_BIT(UCT_IB_QPN_ORDER)) {
         ucs_error("rc mlx5: remote QPN %u is out of range", remote_qpn);

@@ -1116,6 +1116,14 @@ protected:
         return m_total_err_count;
     }
 
+    size_t initiator_err_count() const {
+        return m_initiator_err_count;
+    }
+
+    ucs_status_t err_status() const {
+        return m_err_status;
+    }
+
     static uct_completion_t *m_held_probe_comp;
     static ucs::mock        *m_probe_mock;
     static ucp_worker_h      m_probe_worker;
@@ -1837,3 +1845,281 @@ UCS_TEST_P(test_ucp_fault_tolerance_teardown, inflight_am_force_close)
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_teardown, tcp, "tcp")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_teardown, rc, "rc_v")
 UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_fault_tolerance_teardown, rcx, "rc_x")
+
+
+/* Receiver-side permanent hardware failure in token failover mode: when the
+ * peer cannot provide an RX token, the sender must exit HELD via safe
+ * idempotent fallback for RMA, and must fail cleanly instead of blindly
+ * replaying non-idempotent AM operations. */
+class test_ucp_tf_peer_device_fatal : public test_ucp_fault_tolerance_tf {
+public:
+    static void get_test_variants(std::vector<ucp_test_variant> &variants)
+    {
+        add_variant_with_value(variants, UCP_FEATURE_RMA | UCP_FEATURE_AM,
+                               TEST_OP_PUT | TEST_MSG_SIZE_MEDIUM, "put");
+        add_variant_with_value(variants, UCP_FEATURE_RMA | UCP_FEATURE_AM,
+                               TEST_OP_GET | TEST_MSG_SIZE_MEDIUM, "get");
+        add_variant_with_value(variants, UCP_FEATURE_AM,
+                               TEST_OP_AM | TEST_MSG_SIZE_MEDIUM, "am");
+    }
+
+protected:
+    static ucp_lane_map_t held_lanes(ucp_ep_h ep)
+    {
+        ucp_ep_recovery_arg_t *arg = ucp_ep_recovery_arg(ep);
+        ucp_lane_map_t held        = 0;
+
+        if (arg == NULL) {
+            return 0;
+        }
+
+        for (ucp_lane_index_t lane = 0; lane < ucp_ep_num_lanes(ep); ++lane) {
+            if (arg->tf[lane].state == UCP_EP_TF_LANE_HELD) {
+                held |= UCS_BIT(lane);
+            }
+        }
+
+        return held;
+    }
+
+    static ucp_rsc_index_t lane_dev_index(ucp_ep_h ep, ucp_lane_index_t lane)
+    {
+        ucp_rsc_index_t rsc = ucp_ep_get_rsc_index(ep, lane);
+
+        if (rsc == UCP_NULL_RESOURCE) {
+            return UCP_NULL_RESOURCE;
+        }
+
+        return ep->worker->context->tl_rscs[rsc].dev_index;
+    }
+
+    ucp_lane_index_t find_victim_lane(unsigned op_mask)
+    {
+        ucp_ep_h sender_ep                 = sender().ep(0, INJECTED_EP_INDEX);
+        ucp_ep_h receiver_ep               = receiver().ep(0, INJECTED_EP_INDEX);
+        std::vector<ucp_lane_index_t> lanes = get_lanes(op_mask);
+
+        auto is_live_lane = [](ucp_ep_h ep, ucp_lane_index_t lane) {
+            uct_ep_h uct_ep = ucp_ep_get_lane(ep, lane);
+            return (uct_ep != NULL) && !ucp_wireup_ep_test(uct_ep) &&
+                   !ucp_is_uct_ep_failed(uct_ep);
+        };
+
+        for (ucp_lane_index_t lane : lanes) {
+            if (!is_live_lane(sender_ep, lane) ||
+                !is_live_lane(receiver_ep, lane)) {
+                continue;
+            }
+
+            ucp_rsc_index_t victim_dev = lane_dev_index(receiver_ep, lane);
+            if (victim_dev == UCP_NULL_RESOURCE) {
+                continue;
+            }
+
+            bool has_other_op_dev = false;
+            for (ucp_lane_index_t other : lanes) {
+                if ((other != lane) &&
+                    (lane_dev_index(receiver_ep, other) != victim_dev)) {
+                    has_other_op_dev = true;
+                    break;
+                }
+            }
+
+            bool has_other_am_dev = false;
+            for (ucp_lane_index_t other = 0;
+                 other < ucp_ep_num_lanes(receiver_ep); ++other) {
+                ucp_lane_type_mask_t types =
+                        ucp_ep_config(receiver_ep)->key.lanes[other].lane_types;
+                if ((types & (UCS_BIT(UCP_LANE_TYPE_AM) |
+                              UCS_BIT(UCP_LANE_TYPE_AM_BW))) &&
+                    !(types & UCS_BIT(UCP_LANE_TYPE_FAILED)) &&
+                    (lane_dev_index(receiver_ep, other) != victim_dev)) {
+                    has_other_am_dev = true;
+                    break;
+                }
+            }
+
+            if (has_other_op_dev && has_other_am_dev) {
+                return lane;
+            }
+        }
+
+        return UCP_NULL_LANE;
+    }
+
+    static void trigger_device_fatal(ucp_ep_h ep, ucp_lane_index_t lane)
+    {
+        uct_ep_h uct_ep = ucp_ep_get_lane(ep, lane);
+        ucs_assert(uct_ep != NULL);
+        uct_iface_handle_ep_err(uct_ep->iface, uct_ep, UCS_ERR_NO_DEVICE);
+    }
+};
+
+UCS_TEST_P(test_ucp_tf_peer_device_fatal, rma_fallback,
+           "MAX_RMA_LANES=8", "MAX_EAGER_LANES=8",
+           "RECOVERY_RETRIES=inf", "KEEPALIVE_INTERVAL=0.1s")
+{
+    const unsigned op_mask = get_variant_value();
+    if (!(op_mask & (TEST_OP_PUT | TEST_OP_GET))) {
+        UCS_TEST_SKIP_R("RMA variant only");
+    }
+
+    flush_workers();
+
+    ucp_ep_h sender_ep   = sender().ep(0, INJECTED_EP_INDEX);
+    ucp_ep_h receiver_ep = receiver().ep(0, INJECTED_EP_INDEX);
+    ucp_lane_index_t lane = find_victim_lane(op_mask);
+    if (lane == UCP_NULL_LANE) {
+        UCS_TEST_SKIP_R("need at least 2 distinct devices for RMA fallback");
+    }
+
+    const size_t size = 65536;
+    mem_buffer lbuf(size, UCS_MEMORY_TYPE_HOST, m_seed);
+    mapped_buffer rbuf(size, receiver(), 0, UCS_MEMORY_TYPE_HOST);
+    rbuf.pattern_fill(m_seed);
+    ucs::handle<ucp_rkey_h> rkey = rbuf.rkey(sender());
+
+    /* Baseline transfer before failure. */
+    ucs_status_t status = (op_mask & TEST_OP_PUT) ?
+                          do_put_and_wait(sender_ep, lbuf, rbuf, rkey, size, true) :
+                          do_get_and_wait(sender_ep, lbuf, rbuf, rkey, size, true);
+    ASSERT_UCS_OK(status);
+
+    /* Simulate permanent hardware failure on the receiver's device for lane. */
+    trigger_device_fatal(receiver_ep, lane);
+
+    /* Change payload pattern so we verify the post-failure RMA completes
+     * accurately on the surviving lane. */
+    if (op_mask & TEST_OP_PUT) {
+        memset(lbuf.ptr(), 0x5a, size);
+        memset(rbuf.ptr(), 0x00, size);
+    } else {
+        memset(rbuf.ptr(), 0x6b, size);
+        memset(lbuf.ptr(), 0x00, size);
+    }
+
+    /* Post RMA work and immediately fail the sender's lane so it enters HELD
+     * with outstanding RMA operations on that lane. */
+    std::vector<void*> reqs;
+    for (int i = 0; i < 4; ++i) {
+        void *req = (op_mask & TEST_OP_PUT) ?
+                    ucp_put_nbx(sender_ep, lbuf.ptr(), size,
+                                uintptr_t(rbuf.ptr()), rkey,
+                                &m_req_empty_param) :
+                    ucp_get_nbx(sender_ep, lbuf.ptr(), size,
+                                uintptr_t(rbuf.ptr()), rkey,
+                                &m_req_empty_param);
+        reqs.push_back(req);
+    }
+
+    status = uct_ep_invalidate(ucp_ep_get_lane(sender_ep, lane), 0);
+    if (status == UCS_ERR_UNSUPPORTED) {
+        requests_wait(reqs);
+        UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
+    }
+    ASSERT_UCS_OK(status);
+
+    reqs.push_back(ucp_ep_flush_nbx(sender_ep, &m_req_empty_param));
+    status = requests_wait(reqs);
+    EXPECT_UCS_OK(status);
+    EXPECT_EQ(0, memcmp(lbuf.ptr(), rbuf.ptr(), size));
+    EXPECT_EQ(0u, total_err_count());
+
+    wait_for_cond([sender_ep, lane]() {
+        return (held_lanes(sender_ep) == 0) &&
+               ((sender_ep->ext->unrecoverable_lanes & UCS_BIT(lane)) != 0);
+    }, [this]() { short_progress_loop(); });
+
+    EXPECT_EQ(0ul, held_lanes(sender_ep));
+    EXPECT_NE(0ul, sender_ep->ext->unrecoverable_lanes & UCS_BIT(lane));
+
+    /* Subsequent RMA transfers continue cleanly on the surviving NIC. */
+    if (op_mask & TEST_OP_PUT) {
+        lbuf.pattern_fill(m_seed);
+        rbuf.memset(0);
+        status = do_put_and_wait(sender_ep, lbuf, rbuf, rkey, size, true);
+    } else {
+        rbuf.pattern_fill(m_seed);
+        lbuf.memset(0);
+        status = do_get_and_wait(sender_ep, lbuf, rbuf, rkey, size, true);
+    }
+    EXPECT_UCS_OK(status);
+    EXPECT_EQ(0, memcmp(lbuf.ptr(), rbuf.ptr(), size));
+    EXPECT_EQ(0u, total_err_count());
+
+}
+
+UCS_TEST_P(test_ucp_tf_peer_device_fatal, am_no_blind_replay,
+           "MAX_EAGER_LANES=8", "RECOVERY_RETRIES=inf",
+           "KEEPALIVE_INTERVAL=0.1s")
+{
+    const unsigned op_mask = get_variant_value();
+    if (!(op_mask & TEST_OP_AM)) {
+        UCS_TEST_SKIP_R("AM variant only");
+    }
+
+    flush_workers();
+
+    ucp_ep_h sender_ep    = sender().ep(0, INJECTED_EP_INDEX);
+    ucp_ep_h receiver_ep  = receiver().ep(0, INJECTED_EP_INDEX);
+    ucp_lane_index_t lane = ucp_ep_get_am_lane(sender_ep);
+    ucp_rsc_index_t victim_dev = lane_dev_index(receiver_ep, lane);
+    bool has_other_am_dev = false;
+    for (ucp_lane_index_t other = 0; other < ucp_ep_num_lanes(receiver_ep);
+         ++other) {
+        ucp_lane_type_mask_t types =
+                ucp_ep_config(receiver_ep)->key.lanes[other].lane_types;
+        if ((types & (UCS_BIT(UCP_LANE_TYPE_AM) |
+                      UCS_BIT(UCP_LANE_TYPE_AM_BW))) &&
+            !(types & UCS_BIT(UCP_LANE_TYPE_FAILED)) &&
+            (lane_dev_index(receiver_ep, other) != victim_dev)) {
+            has_other_am_dev = true;
+            break;
+        }
+    }
+    if ((victim_dev == UCP_NULL_RESOURCE) || !has_other_am_dev) {
+        UCS_TEST_SKIP_R("need at least 2 distinct AM devices for AM test");
+    }
+
+    /* Fail receiver's am_lane permanently and move its QP to error so packets
+     * sent by the initiator on this lane are not acknowledged and remain
+     * outstanding when the initiator lane fails. */
+    uct_ep_h recv_uct_ep = ucp_ep_get_lane(receiver_ep, lane);
+    ucs_status_t status  = uct_ep_invalidate(recv_uct_ep, 0);
+    if (status == UCS_ERR_UNSUPPORTED) {
+        UCS_TEST_SKIP_R("uct_ep_invalidate is not supported");
+    }
+    ASSERT_UCS_OK(status);
+    trigger_device_fatal(receiver_ep, lane);
+
+    /* Post eager AM sends directly onto am_lane so non-idempotent AM WQEs are
+     * outstanding on the victim lane when it is held. */
+    std::vector<uint8_t> sbuf(64, 0x42);
+    std::vector<void*> reqs;
+    for (int i = 0; i < 4; ++i) {
+        reqs.push_back(ucp_am_send_nbx(sender_ep, AM_ID, NULL, 0, sbuf.data(),
+                                       sbuf.size(), &m_req_empty_param));
+    }
+
+    ASSERT_UCS_OK(uct_ep_invalidate(ucp_ep_get_lane(sender_ep, lane), 0));
+
+    {
+        scoped_log_handler slh(wrap_errors_logger);
+        wait_for_cond([this, sender_ep]() {
+            return (initiator_err_count() > 0) ||
+                   ((sender_ep->flags & UCP_EP_FLAG_FAILED) != 0);
+        }, [this]() { short_progress_loop(); });
+
+        for (void *req : reqs) {
+            if (UCS_PTR_IS_PTR(req)) {
+                request_wait(req);
+            }
+        }
+    }
+
+    EXPECT_EQ(1u, initiator_err_count());
+    EXPECT_EQ(UCS_ERR_ENDPOINT_TIMEOUT, err_status());
+    EXPECT_EQ(0ul, held_lanes(sender_ep));
+}
+
+UCP_INSTANTIATE_TEST_CASE_TLS(test_ucp_tf_peer_device_fatal, rcx, "rc_x")
