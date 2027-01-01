@@ -429,6 +429,115 @@ static void ucp_worker_iface_disarm(ucp_worker_iface_t *wiface)
     }
 }
 
+static void ucp_worker_iface_remove_event_handler(ucp_worker_iface_t *wiface,
+                                                  int is_sync)
+{
+    ucs_status_t status;
+
+    if (wiface->event_fd == -1) {
+        return;
+    }
+
+    ucs_assertv(ucp_worker_iface_use_event_fd(wiface),
+                "%p: has event fd %d, but it has to not use this mechanism",
+                wiface, wiface->event_fd);
+
+    status = ucs_async_remove_handler(wiface->event_fd, is_sync);
+    if (status != UCS_OK) {
+        ucs_warn("failed to remove event handler for fd %d: %s",
+                 wiface->event_fd, ucs_status_string(status));
+    }
+
+    wiface->event_fd = -1;
+}
+
+static void ucp_worker_iface_activate_arm_unmark_busy(ucp_worker_iface_t *wiface);
+
+static ucp_rsc_index_t
+ucp_worker_find_rsc_index(ucp_worker_h worker, uct_iface_h iface)
+{
+    ucp_rsc_index_t iface_id;
+    ucp_worker_iface_t *wiface;
+
+    for (iface_id = 0; iface_id < worker->num_ifaces; ++iface_id) {
+        wiface = worker->ifaces[iface_id];
+        if ((wiface != NULL) && (wiface->iface == iface)) {
+            return wiface->rsc_index;
+        }
+    }
+
+    return UCP_NULL_RESOURCE;
+}
+
+static void
+ucp_context_mark_dev_mds_failed(ucp_context_h context,
+                                ucp_rsc_index_t dev_index)
+{
+    ucp_md_map_t dev_md_map = 0;
+    ucp_rsc_index_t rsc_index;
+    ucp_md_index_t md_index;
+
+    UCP_TL_BITMAP_FOR_EACH_BIT(rsc_index, &context->tl_bitmap) {
+        if (context->tl_rscs[rsc_index].dev_index == dev_index) {
+            dev_md_map |= UCS_BIT(context->tl_rscs[rsc_index].md_index);
+        }
+    }
+
+    /* Only mark an MD permanently failed if every resource on that MD
+     * belongs to the failed physical device (e.g., per-HCA IB MDs, not
+     * shared multi-device MDs such as TCP). */
+    UCP_TL_BITMAP_FOR_EACH_BIT(rsc_index, &context->tl_bitmap) {
+        md_index = context->tl_rscs[rsc_index].md_index;
+        if ((dev_md_map & UCS_BIT(md_index)) &&
+            (context->tl_rscs[rsc_index].dev_index != dev_index)) {
+            dev_md_map &= ~UCS_BIT(md_index);
+        }
+    }
+
+    if (dev_md_map != 0) {
+        ucs_atomic_or64(&context->failed_md_map, dev_md_map);
+    }
+}
+
+static void ucp_worker_iface_mark_failed(ucp_worker_h worker,
+                                         ucp_rsc_index_t rsc_index)
+{
+    ucp_context_h context = worker->context;
+    ucp_rsc_index_t dev_index;
+    ucp_rsc_index_t iface_id;
+    ucp_worker_iface_t *wiface;
+
+    if (rsc_index == UCP_NULL_RESOURCE) {
+        return;
+    }
+
+    UCP_WORKER_THREAD_CS_CHECK_IS_BLOCKED(worker);
+
+    dev_index = context->tl_rscs[rsc_index].dev_index;
+    ucp_context_mark_dev_mds_failed(context, dev_index);
+
+    for (iface_id = 0; iface_id < worker->num_ifaces; ++iface_id) {
+        wiface = worker->ifaces[iface_id];
+        if ((wiface == NULL) ||
+            (context->tl_rscs[wiface->rsc_index].dev_index != dev_index) ||
+            ucp_worker_iface_is_failed(wiface)) {
+            continue;
+        }
+
+        ucs_diag("worker %p: marking " UCP_WIFACE_FMT
+                 " as permanently failed",
+                 worker, UCP_WIFACE_ARG(wiface));
+        wiface->flags |= UCP_WORKER_IFACE_FLAG_FAILED;
+        UCS_STATIC_BITMAP_RESET(&worker->scalable_tl_bitmap,
+                                wiface->rsc_index);
+        ucp_worker_iface_activate_arm_unmark_busy(wiface);
+        uct_worker_progress_unregister_safe(worker->uct,
+                                            &wiface->check_events_id);
+        ucp_worker_iface_disarm(wiface);
+        ucp_worker_iface_remove_event_handler(wiface, 0);
+    }
+}
+
 static ucs_status_t ucp_worker_wakeup_signal_fd(ucp_worker_h worker)
 {
     uint64_t dummy = 1;
@@ -521,7 +630,14 @@ ucp_worker_iface_handle_uct_ep_failure(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
             }
         }
 
-        ucp_ep_set_lanes_failed(ucp_ep, UCS_BIT(lane), status);
+        if (ucp_worker_iface_is_failed(
+                    ucp_worker_iface(ucp_ep->worker,
+                                     ucp_ep_get_rsc_index(ucp_ep, lane)))) {
+            ucp_ep_set_device_lanes_failed(ucp_ep, lane, status);
+        } else {
+            ucp_ep_set_lanes_failed(ucp_ep, UCS_BIT(lane), status);
+        }
+
         return UCS_OK;
     }
 
@@ -595,6 +711,12 @@ ucp_worker_iface_error_handler(void *arg, uct_ep_h uct_ep, ucs_status_t status)
 
     ucs_debug("worker %p: error handler called for UCT EP %p: %s", worker,
               uct_ep, ucs_status_string(status));
+
+    if (status == UCS_ERR_NO_DEVICE) {
+        ucp_worker_iface_mark_failed(worker,
+                                     ucp_worker_find_rsc_index(worker,
+                                                               uct_ep->iface));
+    }
 
     if (ucp_worker_is_uct_ep_discarding(worker, uct_ep)) {
         ucs_debug("UCT EP %p is being discarded on UCP Worker %p",
@@ -676,6 +798,12 @@ void ucp_worker_iface_activate(ucp_worker_iface_t *wiface, unsigned uct_flags,
 
     ucp_worker_iface_activate_arm_unmark_busy(wiface);
 
+    ++worker->num_active_ifaces;
+
+    if (ucp_worker_iface_is_failed(wiface)) {
+        return;
+    }
+
     if (ucp_worker_iface_has_event_notify(wiface)) {
         if (ucp_worker_iface_use_event_fd(wiface)) {
             /* Add to user wakeup */
@@ -686,8 +814,6 @@ void ucp_worker_iface_activate(ucp_worker_iface_t *wiface, unsigned uct_flags,
         wiface->flags |= UCP_WORKER_IFACE_FLAG_ON_ARM_LIST;
         ucs_list_add_tail(&worker->arm_ifaces, &wiface->arm_list);
     }
-
-    ++worker->num_active_ifaces;
 
     uct_iface_progress_enable(wiface->iface,
                               UCT_PROGRESS_SEND | UCT_PROGRESS_RECV | uct_flags);
@@ -711,8 +837,8 @@ static ucs_status_t ucp_worker_iface_check_events_do(ucp_worker_iface_t *wiface,
 
     ucs_trace_func("wiface=%p iface=%p", wiface, wiface->iface);
 
-    if (wiface->activate_count > 0) {
-        ucs_trace("iface %p already activated", wiface->iface);
+    if ((wiface->activate_count > 0) || ucp_worker_iface_is_failed(wiface)) {
+        ucs_trace("iface %p already activated or failed", wiface->iface);
         *progress_count = 0;
         return UCS_OK;
     }
@@ -749,6 +875,11 @@ static ucs_status_t ucp_worker_iface_check_events_do(ucp_worker_iface_t *wiface,
                 }
             }
 
+            return UCS_OK;
+        } else if (status == UCS_ERR_NO_DEVICE) {
+            UCS_ASYNC_BLOCK(&wiface->worker->async);
+            ucp_worker_iface_mark_failed(wiface->worker, wiface->rsc_index);
+            UCS_ASYNC_UNBLOCK(&wiface->worker->async);
             return UCS_OK;
         } else if (status != UCS_ERR_BUSY) {
             ucs_fatal("check_events: failed to arm " UCP_WIFACE_FMT ": %s",
@@ -849,7 +980,8 @@ static void ucp_worker_iface_deactivate(ucp_worker_iface_t *wiface, int force)
     ucp_worker_set_am_handlers(wiface, 1);
 
     /* Prepare for next receive event */
-    if (ucs_test_all_flags(wiface->attr.cap.event_flags,
+    if (!ucp_worker_iface_is_failed(wiface) &&
+        ucs_test_all_flags(wiface->attr.cap.event_flags,
                            UCP_WIREUP_UCT_EVENT_CAP_FLAGS)) {
         ucp_worker_iface_check_events(wiface, force);
     }
@@ -963,6 +1095,17 @@ static void ucp_worker_iface_async_cb_event(void *arg, unsigned flags)
     ucp_worker_iface_t *wiface = arg;
 
     ucs_trace_func("async_cb for iface=%p flags=%u", wiface->iface, flags);
+
+    if (ucp_worker_iface_is_failed(wiface)) {
+        return;
+    }
+
+    if (flags & UCT_EVENT_DEVICE_FATAL) {
+        UCS_ASYNC_BLOCK(&wiface->worker->async);
+        ucp_worker_iface_mark_failed(wiface->worker, wiface->rsc_index);
+        UCS_ASYNC_UNBLOCK(&wiface->worker->async);
+        return;
+    }
 
     if (flags & UCT_EVENT_PROGRESS) {
         ucp_worker_signal_internal(wiface->worker);
@@ -1186,7 +1329,8 @@ static void ucp_worker_iface_ep_event_cb(void *arg, uct_ep_h uct_ep,
     UCS_ASYNC_BLOCK(&worker->async);
     /* Many endpoints of the interface can report a change of the same device,
      * so update all of them once, instead of looking up each endpoint */
-    if (!(wiface->flags & UCP_WORKER_IFACE_FLAG_PATH_BW_PENDING)) {
+    if (!ucp_worker_iface_is_failed(wiface) &&
+        !(wiface->flags & UCP_WORKER_IFACE_FLAG_PATH_BW_PENDING)) {
         wiface->flags |= UCP_WORKER_IFACE_FLAG_PATH_BW_PENDING;
         ucs_callbackq_add_oneshot(&worker->uct->progress_q, wiface,
                                   ucp_worker_iface_path_bw_progress, wiface);
@@ -1199,9 +1343,14 @@ static void
 ucp_worker_iface_async_fd_event(int fd, ucs_event_set_types_t events, void *arg)
 {
     ucp_worker_iface_t *wiface = arg;
-    int event_fd               = ucp_worker_iface_get_event_fd(wiface);
+    int event_fd;
     ucs_status_t status;
 
+    if (ucp_worker_iface_is_failed(wiface)) {
+        return;
+    }
+
+    event_fd = ucp_worker_iface_get_event_fd(wiface);
     ucs_assertv(fd == event_fd, "fd=%d vs wiface::event_fd=%d", fd, event_fd);
     ucs_trace_func(UCP_WIFACE_FMT " fd=%d", UCP_WIFACE_ARG(wiface), event_fd);
 
@@ -1886,25 +2035,6 @@ err_free_iface:
     return status;
 }
 
-static void ucp_worker_iface_remove_event_handler(ucp_worker_iface_t *wiface)
-{
-    ucs_status_t status;
-
-    if (wiface->event_fd == -1) {
-        return;
-    }
-
-    ucs_assertv(ucp_worker_iface_use_event_fd(wiface),
-                "%p: has event fd %d, but it has to not use this mechanism",
-                wiface, wiface->event_fd);
-
-    status = ucs_async_remove_handler(wiface->event_fd, 1);
-    if (status != UCS_OK) {
-        ucs_warn("failed to remove event handler for fd %d: %s",
-                 wiface->event_fd, ucs_status_string(status));
-    }
-}
-
 ucs_status_t ucp_worker_iface_init(ucp_worker_h worker, ucp_rsc_index_t tl_id,
                                    ucp_worker_iface_t *wiface)
 {
@@ -1957,7 +2087,7 @@ ucs_status_t ucp_worker_iface_init(ucp_worker_h worker, ucp_rsc_index_t tl_id,
     return UCS_OK;
 
 err_unset_handler:
-    ucp_worker_iface_remove_event_handler(wiface);
+    ucp_worker_iface_remove_event_handler(wiface, 1);
 err:
     return status;
 }
@@ -1970,7 +2100,7 @@ void ucp_worker_iface_cleanup(ucp_worker_iface_t *wiface)
     uct_worker_progress_unregister_safe(wiface->worker->uct,
                                         &wiface->check_events_id);
     ucp_worker_iface_disarm(wiface);
-    ucp_worker_iface_remove_event_handler(wiface);
+    ucp_worker_iface_remove_event_handler(wiface, 1);
     ucp_worker_uct_iface_close(wiface);
     ucs_free(wiface);
 }
@@ -3783,6 +3913,13 @@ ucs_status_t ucp_worker_arm(ucp_worker_h worker)
         status = uct_iface_event_arm(wiface->iface, worker->uct_events);
         ucs_trace_data("arm " UCP_WIFACE_FMT " returned %s",
                        UCP_WIFACE_ARG(wiface), ucs_status_string(status));
+        if (status == UCS_ERR_NO_DEVICE) {
+            UCS_ASYNC_BLOCK(&worker->async);
+            ucp_worker_iface_mark_failed(worker, wiface->rsc_index);
+            UCS_ASYNC_UNBLOCK(&worker->async);
+            status = UCS_ERR_BUSY;
+            break;
+        }
         if (status != UCS_OK) {
             break;
         }

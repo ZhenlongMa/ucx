@@ -1181,7 +1181,9 @@ ucp_wireup_augment_aux_tls(ucp_ep_h ep, ucp_lane_map_t lane_map,
         }
 
         UCP_TL_BITMAP_FOR_EACH_BIT(aux_rsc, &context->tl_bitmap) {
-            if (UCS_STATIC_BITMAP_GET(*tl_bitmap, aux_rsc)) {
+            if (UCS_STATIC_BITMAP_GET(*tl_bitmap, aux_rsc) ||
+                ucp_worker_iface_is_failed(
+                        ucp_worker_iface(ep->worker, aux_rsc))) {
                 continue;
             }
 
@@ -2387,6 +2389,11 @@ ucp_wireup_get_reachable_mds(ucp_ep_h ep, unsigned ep_init_flags,
 
     ae_dst_md_map = 0;
     UCP_TL_BITMAP_FOR_EACH_BIT(rsc_index, &context->tl_bitmap) {
+        if (ucp_worker_iface_is_failed(
+                    ucp_worker_iface(ep->worker, rsc_index))) {
+            continue;
+        }
+
         ucp_unpacked_address_for_each(ae, remote_address) {
             *info_str = '\0';
             if (ucp_wireup_is_reachable(ep, ep_init_flags, rsc_index, ae,

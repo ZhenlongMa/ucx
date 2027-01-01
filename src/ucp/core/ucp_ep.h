@@ -1149,6 +1149,9 @@ ucs_status_t ucp_ep_flush_mem_progress(uct_pending_req_t *self);
  */
 ucp_lane_map_t ucp_ep_config_get_failed_lanes(const ucp_ep_config_key_t *key);
 
+void ucp_ep_set_device_lanes_failed(ucp_ep_h ucp_ep, ucp_lane_index_t lane,
+                                    ucs_status_t status);
+
 
 /**
  * @brief Clear UCP_LANE_TYPE_FAILED for a subset of previously failed lanes

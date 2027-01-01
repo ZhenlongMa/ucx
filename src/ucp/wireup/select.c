@@ -575,6 +575,12 @@ static UCS_F_NOINLINE ucs_status_t ucp_wireup_select_transport(
         resource       = &context->tl_rscs[rsc_index].tl_rsc;
         dev_index      = context->tl_rscs[rsc_index].dev_index;
         wiface         = ucp_worker_iface(worker, rsc_index);
+        if (ucp_worker_iface_is_failed(wiface)) {
+            ucs_trace(UCT_TL_RESOURCE_DESC_FMT " : iface permanently failed",
+                      UCT_TL_RESOURCE_DESC_ARG(resource));
+            continue;
+        }
+
         iface_attr     = ucp_worker_iface_get_attr(worker, rsc_index);
         md_index       = context->tl_rscs[rsc_index].md_index;
         md_attr        = &context->tl_mds[md_index].attr;

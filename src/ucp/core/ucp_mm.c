@@ -181,7 +181,8 @@ ucs_status_t ucp_mem_rereg_mds(ucp_context_h context, ucp_md_map_t reg_md_map,
         } else if (md_attr->flags & UCT_MD_FLAG_REG) {
             ucs_assert(address != NULL);
 
-            if (!(md_attr->reg_mem_types & UCS_BIT(mem_type))) {
+            if (!(md_attr->reg_mem_types & UCS_BIT(mem_type)) ||
+                (context->failed_md_map & UCS_BIT(md_index))) {
                 continue;
             }
 
@@ -228,6 +229,12 @@ ucs_status_t ucp_mem_rereg_mds(ucp_context_h context, ucp_md_map_t reg_md_map,
                 goto err_dereg;
             }
         }
+    }
+
+    if ((new_md_map == 0) && (reg_md_map & context->failed_md_map) &&
+        (length > 0) && !(uct_flags & UCT_MD_MEM_FLAG_HIDE_ERRORS)) {
+        status = UCS_ERR_NO_DEVICE;
+        goto err_dereg;
     }
 
     /* Update md_map, note that MDs which did not support registration will be
@@ -637,7 +644,8 @@ ucp_memh_register_internal(ucp_context_h context, ucp_mem_h memh,
     ucp_sys_dev_map_t sys_dev_map;
 
     if (gva_enable) {
-        status = ucp_memh_register_gva(context, memh, md_map);
+        status = ucp_memh_register_gva(context, memh,
+                                       md_map & ~context->failed_md_map);
         if ((status != UCS_OK) && !(uct_flags & UCT_MD_MEM_FLAG_HIDE_ERRORS)) {
             return status;
         }
@@ -651,6 +659,15 @@ ucp_memh_register_internal(ucp_context_h context, ucp_mem_h memh,
                       md_index, context->tl_mds[md_index].rsc.md_name,
                       memh->mem_flags,
                       context->tl_mds[md_index].attr.required_mem_flags);
+        }
+    }
+
+    if (reg_md_map & context->failed_md_map) {
+        reg_md_map &= ~context->failed_md_map;
+        if ((reg_md_map == 0) && (memh->md_map == 0) &&
+            !(allow_partial_reg &&
+              (uct_flags & UCT_MD_MEM_FLAG_HIDE_ERRORS))) {
+            return UCS_ERR_NO_DEVICE;
         }
     }
 

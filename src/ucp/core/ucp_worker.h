@@ -132,9 +132,12 @@ enum {
     UCP_WORKER_IFACE_FLAG_UNUSED            = UCS_BIT(3), /**< There is another UCP iface
                                                                with the same caps, but
                                                                with better performance */
-    UCP_WORKER_IFACE_FLAG_PATH_BW_PENDING   = UCS_BIT(4)  /**< Path bandwidth of the
+    UCP_WORKER_IFACE_FLAG_PATH_BW_PENDING   = UCS_BIT(4), /**< Path bandwidth of the
                                                                endpoints is to be
                                                                sampled */
+    UCP_WORKER_IFACE_FLAG_FAILED            = UCS_BIT(5)  /**< UCP iface backing device
+                                                               suffered a permanent
+                                                               hardware failure */
 };
 
 
@@ -538,6 +541,13 @@ void ucp_worker_iface_activate(ucp_worker_iface_t *wiface, unsigned uct_flags,
                                const char *reason);
 
 int ucp_worker_iface_is_activated(const ucp_worker_iface_t *wiface);
+
+static UCS_F_ALWAYS_INLINE int
+ucp_worker_iface_is_failed(const ucp_worker_iface_t *wiface)
+{
+    return (wiface != NULL) &&
+           !!(wiface->flags & UCP_WORKER_IFACE_FLAG_FAILED);
+}
 
 void ucp_worker_keepalive_add_ep(ucp_ep_h );
 
